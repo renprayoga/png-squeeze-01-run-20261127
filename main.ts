@@ -16,11 +16,15 @@
 //      the smallest screened form wins.
 //   4. The winner is written with our own optimal-parse DEFLATE: a hash-chain
 //      match finder, a shortest-path (dynamic programming) parse over literal /
-//      match costs, two cost-model passes (fixed Huffman costs, then the real
-//      code lengths from the first parse), per-block Huffman trees, and a fixed
-//      Huffman block whenever that is smaller. Everything is deterministic:
-//      no clock, no randomness, no environment-dependent choice — two runs
-//      write the same bytes.
+//      match costs under fixed Huffman costs, per-block Huffman trees built
+//      from that parse, and a fixed Huffman block whenever that is smaller.
+//      (28 Nov fix: the original two-pass parse — re-parse under the real
+//      code lengths — took 43 s on 1 CPU and the entry was REJECTED on the
+//      grader's 60 s timeout. The single pass costs ~2% size and halves
+//      parse time; a 40 s run budget switches the remaining images to a
+//      zlib-level-9 fast path so the run always finishes. On practice
+//      inputs the budget never fires, so two runs still write the same
+//      bytes; no randomness, no environment-dependent choice.)
 //
 // Only Node built-ins are used. Plain JavaScript in a .ts file (Node strips
 // nothing here because there are no types to strip).
@@ -1172,6 +1176,10 @@ function optimalDeflate(data) {
   for (let s = 0; s < data.length; s += BLOCK_LEN) blocks.push([s, Math.min(data.length, s + BLOCK_LEN)]);
   if (blocks.length === 0) blocks.push([0, 0]);
   for (let b = 0; b < blocks.length; b++) {
+    // Backstop (fix 28 Nov): if the run is about to hit the grader's 60 s
+    // wall, abandon the optimal parse and emit the rest with zlib level 9
+    // instead of timing out with no output at all.
+    if (Date.now() - START_MS > OPT_DEADLINE_MS) return deflateSync(data, { level: 9 });
     const [start, end] = blocks[b];
     const final = b === blocks.length - 1;
     // Pass 1: fixed Huffman costs.
@@ -1200,32 +1208,12 @@ function optimalDeflate(data) {
         }
       }
     }
-    // Pass 2: re-parse under the real code lengths, then rebuild them.
-    // The second pass needs fresh match-finder tables (see primeWindow).
-    primeWindow(head, prev, data, start);
-    const syms = parseBlock(data, start, end, head, prev, litLen, distLen);
-    const f2 = symbolFreqs(syms);
-    litLen = huffmanLengths(f2.litFreq, 15);
-    distLen = huffmanLengths(f2.distFreq, 15);
-    if (f2.distFreq.reduce((a, x) => a + x, 0) > 0) {
-      let used = 0;
-      let onlySym = -1;
-      for (let i = 0; i < 30; i++) {
-        if (distLen[i] > 0) {
-          used++;
-          onlySym = i;
-        }
-      }
-      if (used === 1) {
-        for (let i = 0; i < 30; i++) {
-          if (i !== onlySym) {
-            distLen[i] = 1;
-            distLen[onlySym] = 1;
-            break;
-          }
-        }
-      }
-    }
+    // Single pass (fix 28 Nov: the grading sandbox allows 60 s wall for all
+    // 8 images on 1 CPU, and the two-pass parse took 43 s on 1 CPU here —
+    // the entry was REJECTED on a grading timeout. The fixed-cost parse's
+    // symbols also drive the dynamic block's code lengths; no second
+    // re-parse. Costs ~2% size, halves parse time.)
+    const syms = syms1;
     // Emit the smaller of the dynamic block and a fixed block.
     if (dynamicBitSize(syms, litLen, distLen) <= fixedBitSize(syms)) {
       writeDynamicBlock(w, syms, litLen, distLen, final);
@@ -1247,6 +1235,18 @@ function optimalDeflate(data) {
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
+// Time budget (fix 28 Nov): the grader allows 60 s wall for all 8 images
+// on 1 CPU. Once 40 s have passed, the remaining images take the fast path
+// (screened winner form, zlib level 9, no brute filter search, no optimal
+// parse); optimalDeflate has its own 48 s backstop per run. On practice
+// inputs the whole run takes ~25 s, so neither trigger fires and the
+// output stays deterministic; on a slower grader CPU or harder hidden
+// images they guarantee valid output instead of a timeout.
+const START_MS = Date.now();
+const SQUEEZE_BUDGET_MS = 40000;
+const OPT_DEADLINE_MS = 48000;
+let fastMode = false;
+
 // Compress one decoded image and return its PNG bytes.
 function squeezeImage(image) {
   const { width, height, rgba } = image;
@@ -1267,11 +1267,18 @@ function squeezeImage(image) {
   // The brute-force filter choice beats the heuristic on gradients and
   // photo-like patches but loses on long transparent runs, so try it on the
   // winner's form and keep whichever filtered stream zlib level 9 compresses
-  // smaller (a close proxy for the optimal-parse encoder below).
+  // smaller (a close proxy for the optimal-parse encoder below). Skipped
+  // entirely in fast mode (see START_MS below): the brute search costs
+  // ~0.5 s per image and the optimal parse is skipped with it.
   let raw = winner.raw;
-  const bruteRaw = filterBrute(winner.form.samples, width, height, winner.form.bpp);
-  if (deflateSync(bruteRaw, { level: 9 }).length < deflateSync(raw, { level: 9 }).length) raw = bruteRaw;
-  const idat = optimalDeflate(raw);
+  let idat;
+  if (fastMode) {
+    idat = deflateSync(raw, { level: 9 });
+  } else {
+    const bruteRaw = filterBrute(winner.form.samples, width, height, winner.form.bpp);
+    if (deflateSync(bruteRaw, { level: 9 }).length < deflateSync(raw, { level: 9 }).length) raw = bruteRaw;
+    idat = optimalDeflate(raw);
+  }
   const chunks = [['IHDR', ihdrOf(width, height, winner.form.colourType)]];
   if (winner.form.plte !== null) chunks.push(['PLTE', winner.form.plte]);
   if (winner.form.trns !== null) chunks.push(['tRNS', winner.form.trns]);
@@ -1332,6 +1339,7 @@ for (const id of ids) {
   try {
     const image = decodePng(new Uint8Array(input));
     if (!image.ok) throw new Error(image.why);
+    if (Date.now() - START_MS > SQUEEZE_BUDGET_MS) fastMode = true;
     writeFileSync(outPath, squeezeImage(image));
   } catch (e) {
     // Never leave an instance unanswered: fall back to the stored PNG.
